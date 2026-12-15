@@ -63,7 +63,7 @@ class FrontierReleaseTest(unittest.TestCase):
         self.assertTrue(rollback["partialRollbackForbidden"])
         self.assertEqual(
             rollback["previousKnownGoodRevision"],
-            frontier_release.PREVIOUS_FRONTIER_REVISION,
+            frontier_release.NOTIFICATION_POOL_BASE,
         )
 
     def test_frontier_acceptance_names_real_bounded_owners(self) -> None:

@@ -20,6 +20,8 @@ PREVIOUS_FRONTIER_REVISION = "00bc2d691ab0eefe7df1cca44cf7d6aaaba0c68b"
 RUNTIME_PATCH_BASE = "1f28de216b7da33f1389a941c0e08b17c76c5cbd"
 RUNTIME_PATCH_KIND = "process-local-consumer-lifecycle-observation"
 RUNTIME_PATCH_FILES = ("src/consumer_event.rs", "src/fetcher.rs", "src/lib.rs")
+NOTIFICATION_POOL_BASE = "2798c2a0fb522fb09cd9bb386d09c4f44f54dad6"
+NOTIFICATION_POOL_KIND = "separately-budgeted-notification-pool"
 RUNTIME_ROOTS = (
     ".sqlx",
     "Cargo.lock",
@@ -131,19 +133,29 @@ def describe_runtime_patch() -> dict[str, Any]:
     if base != runtime_snapshot(UPSTREAM_BASE):
         raise ValueError("the reviewed patch base is not upstream-runtime-equivalent")
     current = runtime_snapshot()
+    base_revision, kind = RUNTIME_PATCH_BASE, RUNTIME_PATCH_KIND
+    paths = RUNTIME_PATCH_FILES
+    if git("merge-base", "--is-ancestor", NOTIFICATION_POOL_BASE, "HEAD").returncode == 0:
+        lifecycle = runtime_snapshot(NOTIFICATION_POOL_BASE)
+        if current != lifecycle:
+            base = lifecycle
+            base_revision, kind = NOTIFICATION_POOL_BASE, NOTIFICATION_POOL_KIND
+            paths = ("src/lib.rs",)
     changed = sorted(name for name in base.keys() | current.keys()
                      if base.get(name) != current.get(name))
-    if tuple(changed) != RUNTIME_PATCH_FILES:
+    if tuple(changed) != paths and kind == NOTIFICATION_POOL_KIND:
+        raise ValueError("notification pool patch must change only src/lib.rs from the accepted lifecycle revision")
+    if tuple(changed) != paths:
         raise ValueError("lifecycle patch must change exactly the three reviewed source paths")
     entries = {name: {"before": base.get(name), "after": current.get(name)}
                for name in changed}
     if any(item["after"] is None or item["after"]["mode"] != "100644"
            for item in entries.values()):
-        raise ValueError("lifecycle patch may not delete files or change executable modes")
+        raise ValueError("runtime patch may not delete files or change executable modes")
     declaration = {
         "schemaVersion": 1,
-        "kind": RUNTIME_PATCH_KIND,
-        "baseRevision": RUNTIME_PATCH_BASE,
+        "kind": kind,
+        "baseRevision": base_revision,
         "files": entries,
     }
     return {**declaration, "contentSha256": canonical_sha(declaration)}
@@ -173,7 +185,7 @@ def release_policy() -> dict[str, Any]:
         "rebaseRule": "rebase only onto a reviewed immutable upstream revision and re-run producer plus Frontier consumer acceptance",
         "retirementTrigger": "upstream publishes the SQLx 0.9 adapter and the complete Frontier queue migration/storage/worker acceptance passes",
         "runtimeExpansionProhibited": True,
-        "runtimePatchRule": "Only an explicit exact-source lifecycle-observation declaration is permitted; queue SQL, schema, claim, acknowledgement, credential and handler semantics remain outside its scope.",
+        "runtimePatchRule": "An explicit exact-source declaration is required for lifecycle observation or an isolated notification pool. Queue SQL, schema, claim, acknowledgement, credential and handler semantics remain outside scope.",
     }
 
 
@@ -241,7 +253,10 @@ def build_manifest(runtime_patch: dict[str, Any] | None = None) -> dict[str, Any
             ],
         },
         "rollback": {
-            "previousKnownGoodRevision": PREVIOUS_FRONTIER_REVISION,
+            "previousKnownGoodRevision": (
+                NOTIFICATION_POOL_BASE if runtime_patch and runtime_patch["kind"] == NOTIFICATION_POOL_KIND
+                else PREVIOUS_FRONTIER_REVISION
+            ),
             "partialRollbackForbidden": True,
             "migrationRule": "forward repair is required after an incompatible queue-schema or migration-ledger change",
         },

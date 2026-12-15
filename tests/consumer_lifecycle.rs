@@ -403,3 +403,71 @@ async fn initialized_polling_attempt_stops_when_its_own_database_pool_closes(poo
     );
     running.finish(false).await;
 }
+
+#[sqlx::test(migrations = false)]
+async fn isolated_notify_pool_preserves_query_capacity_and_wakes_job(pool: PgPool) {
+    setup(&pool).await;
+    let (worker, queue) = names();
+    let listener_name = format!("{worker}-listen");
+    let queries = consumer_pool(&pool, 2, Duration::from_secs(2), &worker).await;
+    let notifications = consumer_pool(&pool, 1, Duration::from_secs(2), &listener_name).await;
+    let storage = PostgresStorage::<u32>::new_with_notify(&queries, &Config::new(&queue))
+        .with_listener_pool(&notifications);
+    let (sender, mut received) = mpsc::unbounded_channel::<u32>();
+    let id = worker.clone();
+    let mut running = RunningMonitor::start(Monitor::new().register(move |_| {
+        WorkerBuilder::new(&id)
+            .backend(storage.clone())
+            .data(sender.clone())
+            .build(
+                |value: u32, sender: Data<mpsc::UnboundedSender<u32>>| async move {
+                    sender.send(value)?;
+                    Ok::<(), BoxDynError>(())
+                },
+            )
+    }));
+    running
+        .wait_for(&worker, Signal::Native(ConsumerEvent::NotifyReady))
+        .await;
+    running
+        .wait_for(&worker, Signal::Native(ConsumerEvent::FetchReady))
+        .await;
+
+    let first = queries.acquire().await.expect("first query checkout");
+    let second = queries.acquire().await.expect("second query checkout");
+    assert_eq!(notifications.size() as usize - notifications.num_idle(), 1);
+    assert!(notifications.try_acquire().is_none());
+
+    // Use database time so the insert trigger always sees a job that is due.
+    let job_id = ulid::Ulid::new().to_string();
+    sqlx::query(
+        "INSERT INTO apalis.jobs (id, job_type, job, run_at, status, attempts, max_attempts)          VALUES ($1, $2, convert_to('42','UTF8'), now() - interval '1 second', 'Pending', 0, 5)",
+    )
+    .bind(&job_id)
+    .bind(&queue)
+    .execute(&pool)
+    .await
+    .expect("insert a native fixture job");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), received.recv())
+            .await
+            .is_err(),
+        "notification delivery still requires a query slot to claim the job"
+    );
+    drop((first, second));
+    match tokio::time::timeout(Duration::from_secs(5), received.recv()).await {
+        Ok(value) => assert_eq!(value, Some(42)),
+        Err(_) => {
+            let (status, last_error): (String, Option<String>) =
+                sqlx::query_as("SELECT status, last_error FROM apalis.jobs WHERE id=$1")
+                    .bind(&job_id)
+                    .fetch_one(&pool)
+                    .await
+                    .expect("read the fixture job status");
+            panic!("worker did not receive the native job, status {status}, error {last_error:?}");
+        }
+    }
+    running.finish(true).await;
+    notifications.close().await;
+    queries.close().await;
+}

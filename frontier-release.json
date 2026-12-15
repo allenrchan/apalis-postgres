@@ -2,11 +2,11 @@
   "content": {
     "releaseTooling": {
       "fileCount": 1,
-      "sha256": "d9034302ada758b7aaac36046a005c4bf7a888feb3561403257cd19932cf5ce9"
+      "sha256": "1e27ca786e58433f77c1d38b406b8beb22ed96f4e16eb48a8667168272b277ba"
     },
     "runtime": {
       "fileCount": 84,
-      "sha256": "0299ad0eb4d2c1f9a0c5ed78f52de87b6c7bde6268b0c26dd2a50dd1000ea70c"
+      "sha256": "48286d32595cf187cd84de2cfad5c2ead9cc72c9903c56fa129bc589d2e02986"
     }
   },
   "contractId": "CT-11",
@@ -31,38 +31,21 @@
     "previousFrontierRevision": "00bc2d691ab0eefe7df1cca44cf7d6aaaba0c68b",
     "repository": "https://github.com/allenrchan/apalis-postgres.git",
     "runtimePatch": {
-      "baseRevision": "1f28de216b7da33f1389a941c0e08b17c76c5cbd",
-      "contentSha256": "cacc24b4b5ea576bd2e7f3f987d035668966407c3d3ab3d9cbdf2e1cff82e138",
+      "baseRevision": "2798c2a0fb522fb09cd9bb386d09c4f44f54dad6",
+      "contentSha256": "234528f36768bdc40c57876a884b55bd747e93405bea2f22465d869b2590edd8",
       "files": {
-        "src/consumer_event.rs": {
-          "after": {
-            "mode": "100644",
-            "sha256": "56e29cedd0656422611532f836369d12b52b3f2eedd410335209722af558a9ab"
-          },
-          "before": null
-        },
-        "src/fetcher.rs": {
-          "after": {
-            "mode": "100644",
-            "sha256": "9fcabc5d1a83e03cd8ac5d80e94e362581784feafbb14dd41c27abd849c7c080"
-          },
-          "before": {
-            "mode": "100644",
-            "sha256": "e96bdfc99f4d34a16c5b3a6d2ee43113fc783db50db936375cb2f4b841ad41d8"
-          }
-        },
         "src/lib.rs": {
           "after": {
             "mode": "100644",
-            "sha256": "34ff551e79f038f929397ae3ab133fc0ca8903ec353912359f412e4dc71f7357"
+            "sha256": "b967d37383e90edf6e1d4f4b874e1df578b8992db93f30311f9e777cf168121f"
           },
           "before": {
             "mode": "100644",
-            "sha256": "63c2bffd5cfb5e61ecdf811a40c3cc1d7989cfb6bf95bcc2c190eb16b88f3666"
+            "sha256": "34ff551e79f038f929397ae3ab133fc0ca8903ec353912359f412e4dc71f7357"
           }
         }
       },
-      "kind": "process-local-consumer-lifecycle-observation",
+      "kind": "separately-budgeted-notification-pool",
       "schemaVersion": 1
     }
   },
@@ -86,7 +69,7 @@
     "rebaseRule": "rebase only onto a reviewed immutable upstream revision and re-run producer plus Frontier consumer acceptance",
     "retirementTrigger": "upstream publishes the SQLx 0.9 adapter and the complete Frontier queue migration/storage/worker acceptance passes",
     "runtimeExpansionProhibited": true,
-    "runtimePatchRule": "Only an explicit exact-source lifecycle-observation declaration is permitted; queue SQL, schema, claim, acknowledgement, credential and handler semantics remain outside its scope.",
+    "runtimePatchRule": "An explicit exact-source declaration is required for lifecycle observation or an isolated notification pool. Queue SQL, schema, claim, acknowledgement, credential and handler semantics remain outside scope.",
     "securityResponse": "classify exposure immediately; pin away from a compromised revision or publish a reviewed fork repair under the incident SLA",
     "updateCadence": "review upstream main and security advisories at least monthly and before every pin change"
   },
@@ -99,11 +82,11 @@
       "cargo deny, cargo audit, and cargo vet security review before a changed runtime pin"
     ]
   },
-  "releaseId": "ct11-f491c9d4f0a6229f",
+  "releaseId": "ct11-196322eb9e1c1905",
   "rollback": {
     "migrationRule": "forward repair is required after an incompatible queue-schema or migration-ledger change",
     "partialRollbackForbidden": true,
-    "previousKnownGoodRevision": "00bc2d691ab0eefe7df1cca44cf7d6aaaba0c68b"
+    "previousKnownGoodRevision": "2798c2a0fb522fb09cd9bb386d09c4f44f54dad6"
   },
   "schemaVersion": 1,
   "status": "governed-retain",

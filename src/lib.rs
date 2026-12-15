@@ -95,7 +95,7 @@ pub struct PostgresStorage<
 /// A fetcher that does nothing, used for notify-based storage
 #[derive(Debug, Clone, Default)]
 pub struct PgNotify {
-    _private: PhantomData<()>,
+    listener_pool: Option<PgPool>,
 }
 
 impl<Args, Compact, Codec, Fetcher: Clone> Clone
@@ -367,17 +367,31 @@ where
 }
 
 impl<Args, Decode> PostgresStorage<Args, CompactType, Decode, PgNotify> {
+    /// Reserve the notification connection from a separately budgeted pool.
+    ///
+    /// Both pools must connect to the same database. Claims, registration,
+    /// writes and acknowledgements continue to use the storage pool.
+    pub fn with_listener_pool(mut self, listener_pool: &PgPool) -> Self {
+        self.fetcher.listener_pool = Some(listener_pool.clone());
+        self
+    }
+
     pub fn poll_with_notify(
         &self,
         worker: &WorkerContext,
     ) -> TaskStream<PgTask<CompactType>, sqlx::Error> {
         ConsumerEvent::Enrolled(ConsumerTransport::Notify).emit(worker);
-        let pool = self.pool.clone();
+        let listener_pool = self
+            .fetcher
+            .listener_pool
+            .as_ref()
+            .unwrap_or(&self.pool)
+            .clone();
         let worker_id = worker.name().to_owned();
         let namespace = self.config.queue().to_string();
         let listener_worker = worker.clone();
         let listener = async move {
-            let mut fetcher = PgListener::connect_with(&pool)
+            let mut fetcher = PgListener::connect_with(&listener_pool)
                 .await
                 .expect("Failed to create listener");
             fetcher.listen("apalis::job::insert").await.unwrap();

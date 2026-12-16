@@ -1,5 +1,5 @@
 use futures::{FutureExt, Sink, TryFutureExt};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sqlx::Executor;
 use std::{
     pin::Pin,
@@ -8,6 +8,10 @@ use std::{
 use ulid::Ulid;
 
 use crate::{PgTask, backend::PostgresStorage, error::Error, timestamp::Timestamp};
+
+/// Structured JSONB fields for a task published through the PostgreSQL sink.
+#[derive(Clone, Debug)]
+pub struct JsonTaskMetadata(pub Map<String, Value>);
 
 /// Push a batch of tasks to the database
 pub fn push_tasks<E>(
@@ -37,14 +41,17 @@ where
         run_ats.push(task.run_at().map(|f| f as i64).unwrap_or(now.0 as i64));
         priorities.push(task.priority().map(|f| f as i32).unwrap_or_default());
         max_attempts_vec.push(task.max_attempts().map(|f| f as i32).unwrap_or(25));
-        metadata.push(Value::Object(
-            task.metadata()
-                .clone()
-                .into_inner()
-                .into_iter()
-                .map(|(k, v)| (k, Value::String(v)))
-                .collect(),
-        ));
+        let mut fields: Map<String, Value> = task
+            .metadata()
+            .clone()
+            .into_inner()
+            .into_iter()
+            .map(|(key, value)| (key, Value::String(value)))
+            .collect();
+        if let Some(json) = task.data().get::<JsonTaskMetadata>() {
+            fields.extend(json.0.clone());
+        }
+        metadata.push(Value::Object(fields));
         idempotency_key.push(task.idempotency_key().map(|a| a.to_owned()));
         job_data.push(task.args);
     }

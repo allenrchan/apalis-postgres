@@ -26,6 +26,7 @@ pub use config::Config;
 pub use error::Error;
 pub use persistence::PostgresConsumerProgress;
 pub use pubsub::{InsertEvent, Pubsub};
+pub use sink::JsonTaskMetadata;
 
 /// An alias for [Task], specialized for Postgres.
 pub type PgTask<Args = Vec<u8>> = Task<Args>;

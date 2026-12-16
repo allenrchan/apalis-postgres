@@ -309,6 +309,34 @@ async fn retained_jsonb_metadata_and_pending_job_survive_upgrade() {
     PostgresStorage::setup(&pool)
         .await
         .expect("upstream-compatible migrations over the legacy SQLx ledger");
+    let mut publisher =
+        PostgresStorage::new(&pool).with_config(Config::default().queue("metadata_round_trip"));
+    let native_id = ulid::Ulid::generate().to_string();
+    let mut task = TaskBuilder::new(703_u64)
+        .task_id(native_id.parse().expect("generated task ID"))
+        .build();
+    let mut plain = MetadataStore::default();
+    plain.insert("text", "3").expect("new metadata key");
+    task = task.into_builder().with_metadata(plain).build();
+    task.inject_data(apalis_postgres::JsonTaskMetadata(
+        metadata.as_object().expect("typed metadata object").clone(),
+    ));
+    publisher
+        .push_task(task)
+        .await
+        .expect("publish structured metadata");
+    let persisted: Value = sqlx::query_scalar("SELECT metadata FROM apalis.jobs WHERE id = $1")
+        .bind(native_id)
+        .fetch_one(&pool)
+        .await
+        .expect("inspect native publish");
+    let mut expected = metadata.clone();
+    expected["text"] = json!("3");
+    assert_eq!(
+        persisted, expected,
+        "legacy readers preserve JSONB field types"
+    );
+
     let existing: (String, String, Value) = sqlx::query_as(
         "SELECT pg_typeof(metadata)::text, metadata->>'task_type', metadata
          FROM apalis.jobs WHERE id = $1",

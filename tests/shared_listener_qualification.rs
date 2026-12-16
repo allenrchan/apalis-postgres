@@ -1,5 +1,7 @@
 use apalis::prelude::*;
-use apalis_postgres::{Config, PostgresStorage, factory::PostgresStorageFactory};
+use apalis_postgres::{
+    Config, PostgresConsumerProgress, PostgresStorage, factory::PostgresStorageFactory,
+};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -157,16 +159,28 @@ async fn shared_listener_serves_three_queues_across_database_and_worker_restarts
             .await
             .unwrap();
         let mut factory = PostgresStorageFactory::new(worker_pool.clone());
+        let observation = factory.listener_observation();
+        assert_eq!(observation.listening_generation(), None);
         let mut workers = tokio::task::JoinSet::new();
         let mut task_worker = None;
+        let (progress, mut native_events) = mpsc::unbounded_channel();
 
         for queue in QUEUES {
             let backend = factory
                 .create_with_config(Config::default().queue(queue).batch_size(1))
                 .expect("enrol the queue in the shared factory");
             let reusable_backend = (queue == QUEUES[0]).then(|| backend.clone());
+            let progress = progress.clone();
             let worker = WorkerBuilder::new(format!("{application}-{queue}"))
                 .backend(backend)
+                .on_event(move |_, event| {
+                    if let Event::Custom(event) = event
+                        && let Some(progress_event) =
+                            event.downcast_ref::<PostgresConsumerProgress>()
+                    {
+                        let _ = progress.send((queue, *progress_event));
+                    }
+                })
                 .data(DeliverySink {
                     queue,
                     events: sender.clone(),
@@ -181,23 +195,25 @@ async fn shared_listener_serves_three_queues_across_database_and_worker_restarts
         }
 
         let listener = wait_for_listener(&admin, &application, None).await;
+        assert_eq!(observation.listening_generation(), Some(1));
         timeout(DEADLINE, async {
-            let expected = QUEUES.map(|queue| format!("{application}-{queue}"));
-            loop {
-                let registered: i64 =
-                    sqlx::query_scalar("SELECT count(*) FROM apalis.workers WHERE id = ANY($1)")
-                        .bind(expected.as_slice())
-                        .fetch_one(&admin)
-                        .await
-                        .expect("read native worker registrations");
-                if registered == QUEUES.len() as i64 {
-                    return;
+            let mut registered = std::collections::HashSet::new();
+            let mut fetched = std::collections::HashSet::new();
+            while fetched.len() < QUEUES.len() {
+                let (queue, event) = native_events.recv().await.expect("native worker progress");
+                match event {
+                    PostgresConsumerProgress::Registered => {
+                        registered.insert(queue);
+                    }
+                    PostgresConsumerProgress::Fetched => {
+                        assert!(registered.contains(queue));
+                        fetched.insert(queue);
+                    }
                 }
-                tokio::time::sleep(Duration::from_millis(30)).await;
             }
         })
         .await
-        .expect("all three workers have registered with PostgreSQL");
+        .expect("all three workers completed a native fetch before any job was queued");
         round(&admin, &mut receiver, start, Duration::ZERO).await;
         assert_eq!(listener_pids(&admin, &application).await, [listener]);
         println!("generation={generation} workers=3 listeners=1 delivered=3 acknowledged=3");
@@ -209,7 +225,15 @@ async fn shared_listener_serves_three_queues_across_database_and_worker_restarts
                 .await
                 .unwrap();
             assert!(terminated, "terminate only the fixture's shared listener");
+            timeout(DEADLINE, async {
+                while observation.listening_generation().is_some() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("the terminated listener revokes its readiness");
             let replacement = wait_for_listener(&admin, &application, Some(listener)).await;
+            assert_eq!(observation.listening_generation(), Some(2));
             round(&admin, &mut receiver, start + 3, Duration::ZERO).await;
             assert_eq!(listener_pids(&admin, &application).await, [replacement]);
             println!("database_listener_reconnected=true delivered=3 acknowledged=3");
@@ -248,6 +272,7 @@ async fn shared_listener_serves_three_queues_across_database_and_worker_restarts
             .await
             .expect("worker pool closes");
         assert!(listener_pids(&admin, &application).await.is_empty());
+        assert_eq!(observation.listening_generation(), None);
     }
     admin.close().await;
     sqlx::Postgres::cleanup_test(&db_name)

@@ -24,6 +24,7 @@ mod timestamp;
 
 pub use config::Config;
 pub use error::Error;
+pub use persistence::PostgresConsumerProgress;
 pub use pubsub::{InsertEvent, Pubsub};
 
 /// An alias for [Task], specialized for Postgres.

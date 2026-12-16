@@ -63,10 +63,14 @@
 //! [`PostgresStorage`]: crate::PostgresStorage
 //! [`PgListener`]: sqlx::postgres::PgListener
 //! [`StreamStrategy`]: apalis_core::backend::ext::poll_strategy::StreamStrategy
+use apalis_core::timer::sleep;
 use std::{
     collections::{HashMap, hash_map::Entry},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -87,6 +91,30 @@ use futures::{
 use sqlx::{PgPool, postgres::PgListener};
 
 const QUEUE_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
+const LISTENER_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Native connection readiness for the one listener owned by a factory.
+#[derive(Clone, Debug, Default)]
+pub struct SharedListenerObservation {
+    generation: Arc<AtomicU64>,
+}
+
+impl SharedListenerObservation {
+    /// The current established LISTEN generation, after PostgreSQL acknowledges it.
+    pub fn listening_generation(&self) -> Option<u64> {
+        match self.generation.load(Ordering::Acquire) {
+            0 => None,
+            generation => Some(generation),
+        }
+    }
+}
+
+struct Listening(SharedListenerObservation);
+impl Drop for Listening {
+    fn drop(&mut self) {
+        self.0.generation.store(0, Ordering::Release);
+    }
+}
 
 /// A factory for creating PostgreSQL-backed task queues.
 ///
@@ -117,6 +145,7 @@ pub struct PostgresStorageFactory {
     pool: PgPool,
     registry: Arc<Mutex<HashMap<String, Sender<PgTaskId>>>>,
     drive: Shared<BoxFuture<'static, ()>>,
+    observation: SharedListenerObservation,
 }
 
 impl PostgresStorageFactory {
@@ -129,34 +158,53 @@ impl PostgresStorageFactory {
             Arc::new(Mutex::new(HashMap::default()));
         let p = pool.clone();
         let instances = registry.clone();
+        let observation = SharedListenerObservation::default();
+        let listener_state = observation.clone();
         Self {
             pool,
             drive: async move {
-                let mut listener = PgListener::connect_with(&p).await.unwrap();
-                listener.listen("apalis::job::insert").await.unwrap();
-                listener
-                    .into_stream()
-                    .filter_map(|notification| async move {
-                        let notification = notification.ok()?;
-                        serde_json::from_str::<InsertEvent>(notification.payload()).ok()
-                    })
-                    .for_each(|ev| {
-                        let instances = instances.clone();
-                        async move {
-                            let mut instances = instances.lock().await;
-                            if let Some(sender) = instances.get_mut(&ev.job_type) {
-                                // An outstanding wake is enough to make the consumer query
-                                // its queue. Slow or closing consumers must not stall others.
-                                let _ = sender.try_send(ev.id);
+                let mut generation = 0_u64;
+                while !p.is_closed() {
+                    if let Ok(mut listener) = PgListener::connect_with(&p).await {
+                        // Publish connection loss before creating the replacement. A
+                        // successful query on another pool connection does not certify LISTEN.
+                        listener.eager_reconnect(false);
+                        if listener.listen("apalis::job::insert").await.is_ok() {
+                            generation = generation.saturating_add(1);
+                            listener_state
+                                .generation
+                                .store(generation, Ordering::Release);
+                            let _listening = Listening(listener_state.clone());
+                            while let Ok(Some(notification)) = listener.try_recv().await {
+                                let Ok(ev) =
+                                    serde_json::from_str::<InsertEvent>(notification.payload())
+                                else {
+                                    continue;
+                                };
+                                let mut instances = instances.lock().await;
+                                if let Some(sender) = instances.get_mut(&ev.job_type) {
+                                    // An outstanding wake is enough to make the consumer query
+                                    // its queue. Slow or closing consumers must not stall others.
+                                    let _ = sender.try_send(ev.id);
+                                }
                             }
                         }
-                    })
-                    .await;
+                    }
+                    if !p.is_closed() {
+                        sleep(LISTENER_RETRY_INTERVAL).await;
+                    }
+                }
             }
             .boxed()
             .shared(),
             registry,
+            observation,
         }
+    }
+
+    /// Observe the shared listener separately from each consumer's fetch progress.
+    pub fn listener_observation(&self) -> SharedListenerObservation {
+        self.observation.clone()
     }
 }
 

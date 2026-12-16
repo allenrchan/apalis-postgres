@@ -21,6 +21,15 @@ use crate::{
     timestamp::Timestamp,
 };
 
+/// Process-local progress emitted by the worker that completed the database operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PostgresConsumerProgress {
+    /// PostgreSQL accepted and committed the registration of this worker attempt.
+    Registered,
+    /// This worker finished a native fetch, including a successful empty result.
+    Fetched,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SqlxPersistence {
     pub(crate) pool: PgPool,
@@ -42,6 +51,7 @@ impl Persistence for SqlxPersistence {
             .as_secs();
         register_worker(&mut *tx, queue, worker, &Timestamp(now), "PgStorage").await?;
         tx.commit().await?;
+        worker.emit(PostgresConsumerProgress::Registered);
         if count > 0 {
             tracing::debug!(
                 "{count} Re-enqueued orphaned tasks by worker {}",
@@ -70,6 +80,7 @@ impl Persistence for SqlxPersistence {
         let mut tx = self.pool.begin().await?;
         let res = fetch_next(&mut *tx, &self.config, worker).await?;
         tx.commit().await?;
+        worker.emit(PostgresConsumerProgress::Fetched);
         Ok(res)
     }
 

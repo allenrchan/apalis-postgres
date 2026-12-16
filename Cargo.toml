@@ -11,7 +11,7 @@ homepage = "https://github.com/apalis-dev/apalis-postgres"
 documentation = "https://docs.rs/apalis-postgres"
 keywords = ["apalis", "postgres", "jobs", "queue", "worker"]
 categories = ["asynchronous", "database", "network-programming"]
-publish = true
+publish = false
 
 [features]
 default = ["migrate", "tokio-comp"]

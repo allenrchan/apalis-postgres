@@ -1,4 +1,4 @@
-use std::{collections::HashMap, str::FromStr};
+use std::str::FromStr;
 
 use apalis_core::task::{
     builder::TaskBuilder,
@@ -6,7 +6,7 @@ use apalis_core::task::{
     status::Status,
     task_id::{TaskId, TaskIdError::Decode},
 };
-use sqlx::postgres::types::PgHstore;
+use serde_json::Value;
 use ulid::Ulid;
 
 use crate::{PgTask, error::Error, timestamp::Timestamp};
@@ -27,13 +27,34 @@ pub struct PgTaskRow {
     pub done_at: Option<Timestamp>,
     pub priority: Option<i32>,
     pub idempotency_key: Option<String>,
-    pub metadata: Option<PgHstore>,
+    pub metadata: Option<Value>,
 }
 
 impl TryInto<PgTask<Vec<u8>>> for PgTaskRow {
     type Error = Error;
 
     fn try_into(self) -> Result<PgTask<Vec<u8>>, Self::Error> {
+        let metadata = match self.metadata {
+            Some(Value::Object(entries)) => MetadataStore::from_map(
+                entries
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let text = match value {
+                            Value::String(value) => value,
+                            value => value.to_string(),
+                        };
+                        (key, text)
+                    })
+                    .collect(),
+            ),
+            None | Some(Value::Null) => MetadataStore::default(),
+            Some(_) => {
+                return Err(sqlx::Error::Protocol(
+                    "Apalis JSONB job metadata must be an object".into(),
+                )
+                .into());
+            }
+        };
         let mut task = TaskBuilder::new(
             self.job
                 .ok_or_else(|| sqlx::Error::ColumnNotFound("job".into()))?,
@@ -75,16 +96,7 @@ impl TryInto<PgTask<Vec<u8>>> for PgTaskRow {
         .done_at(self.done_at.map(|dt| dt.0))
         .lock_by(self.lock_by)
         .priority(self.priority.map(|v| v as usize).unwrap_or_default())
-        .with_metadata(
-            self.metadata
-                .map(|meta| {
-                    meta.into_iter()
-                        .map(|(k, v)| (k, v.unwrap()))
-                        .collect::<HashMap<String, String>>()
-                })
-                .map(MetadataStore::from_map)
-                .unwrap_or_default(),
-        );
+        .with_metadata(metadata);
 
         if let Some(idempotency_key) = self.idempotency_key {
             task = task.idempotency_key(idempotency_key);

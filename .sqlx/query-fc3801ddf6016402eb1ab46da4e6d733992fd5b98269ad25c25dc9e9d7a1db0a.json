@@ -77,19 +77,14 @@
       },
       {
         "ordinal": 12,
-        "name": "idempotency_key",
-        "type_info": "Text",
+        "name": "metadata",
+        "type_info": "Jsonb",
         "origin": "Expression"
       },
       {
         "ordinal": 13,
-        "name": "metadata",
-        "type_info": {
-          "Custom": {
-            "name": "hstore",
-            "kind": "Simple"
-          }
-        },
+        "name": "idempotency_key",
+        "type_info": "Text",
         "origin": "Expression"
       }
     ],

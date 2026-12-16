@@ -64,29 +64,29 @@
 //! [`PgListener`]: sqlx::postgres::PgListener
 //! [`StreamStrategy`]: apalis_core::backend::ext::poll_strategy::StreamStrategy
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
+    time::Duration,
 };
 
 use crate::{PgTaskId, PostgresStorage, config::Config, pubsub::InsertEvent};
 use apalis_core::backend::{
     BackendConfig,
-    ext::{
-        BackendExt,
-        poll_strategy::{PollWith, StreamStrategy},
-    },
+    ext::poll_strategy::{IntervalStrategy, PollSnapshot, PollStrategy, PollWith, StreamStrategy},
     factory::BackendFactory,
 };
 
 use futures::{
-    FutureExt, SinkExt, Stream, StreamExt,
+    FutureExt, Stream, StreamExt,
     channel::mpsc::{self, Receiver, Sender},
     future::{BoxFuture, Shared},
     lock::Mutex,
 };
 use sqlx::{PgPool, postgres::PgListener};
+
+const QUEUE_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// A factory for creating PostgreSQL-backed task queues.
 ///
@@ -136,25 +136,19 @@ impl PostgresStorageFactory {
                 listener.listen("apalis::job::insert").await.unwrap();
                 listener
                     .into_stream()
-                    .filter_map(|notification| {
-                        let instances = instances.clone();
-                        async move {
-                            let pg_notification = notification.ok()?;
-                            let payload = pg_notification.payload();
-                            let ev: InsertEvent = serde_json::from_str(payload).ok()?;
-                            let instances = instances.lock().await;
-                            if instances.get(&ev.job_type).is_some() {
-                                return Some(ev);
-                            }
-                            None
-                        }
+                    .filter_map(|notification| async move {
+                        let notification = notification.ok()?;
+                        serde_json::from_str::<InsertEvent>(notification.payload()).ok()
                     })
                     .for_each(|ev| {
                         let instances = instances.clone();
                         async move {
                             let mut instances = instances.lock().await;
-                            let sender = instances.get_mut(&ev.job_type).unwrap();
-                            sender.send(ev.id).await.unwrap();
+                            if let Some(sender) = instances.get_mut(&ev.job_type) {
+                                // An outstanding wake is enough to make the consumer query
+                                // its queue. Slow or closing consumers must not stall others.
+                                let _ = sender.try_send(ev.id);
+                            }
                         }
                     })
                     .await;
@@ -182,7 +176,7 @@ pub enum PostgresFactoryError {
 }
 
 impl<Args> BackendFactory<Args> for PostgresStorageFactory {
-    type Backend = PollWith<PostgresStorage<Args>, StreamStrategy<SharedFetcher>>;
+    type Backend = PollWith<PostgresStorage<Args>, SharedQueuePolling>;
     type Error = PostgresFactoryError;
 
     fn create(&mut self) -> Result<Self::Backend, Self::Error>
@@ -197,18 +191,44 @@ impl<Args> BackendFactory<Args> for PostgresStorageFactory {
             .try_lock()
             .ok_or(PostgresFactoryError::RegistryLocked)?;
 
-        let (tx, rx) = mpsc::channel(config.batch_size * registry.len());
-        if registry.insert(config.queue.to_string(), tx).is_some() {
-            return Err(PostgresFactoryError::NamespaceExists(
-                config.queue.to_string(),
-            ));
+        let (tx, rx) = mpsc::channel(1);
+        match registry.entry(config.queue.to_string()) {
+            Entry::Vacant(entry) => {
+                entry.insert(tx);
+            }
+            Entry::Occupied(entry) => {
+                return Err(PostgresFactoryError::NamespaceExists(entry.key().clone()));
+            }
         }
-        Ok(PostgresStorage::new(&self.pool)
-            .with_config(config)
-            .poll_with_stream(SharedFetcher {
-                poller: self.drive.clone(),
-                receiver: Arc::new(Mutex::new(rx)),
-            }))
+        Ok(PollWith::new(
+            PostgresStorage::new(&self.pool).with_config(config),
+            SharedQueuePolling {
+                notifications: StreamStrategy::new(SharedFetcher {
+                    poller: self.drive.clone(),
+                    receiver: Arc::new(Mutex::new(rx)),
+                }),
+                fallback: IntervalStrategy::new(QUEUE_RECHECK_INTERVAL),
+            },
+        ))
+    }
+}
+
+/// Wake promptly on notifications and recover durable work when no wake arrives.
+#[derive(Clone, Debug)]
+pub struct SharedQueuePolling {
+    notifications: StreamStrategy<SharedFetcher>,
+    fallback: IntervalStrategy,
+}
+
+impl PollStrategy for SharedQueuePolling {
+    fn poll_drive(&mut self, cx: &mut Context<'_>, snapshot: &PollSnapshot) -> Poll<Option<()>> {
+        let wake = self.notifications.poll_drive(cx, snapshot);
+        let periodic = self.fallback.poll_drive(cx, snapshot);
+        if matches!(wake, Poll::Ready(Some(()))) || matches!(periodic, Poll::Ready(Some(()))) {
+            Poll::Ready(Some(()))
+        } else {
+            Poll::Pending
+        }
     }
 }
 

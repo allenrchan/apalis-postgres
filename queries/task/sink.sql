@@ -19,5 +19,5 @@ SELECT
     unnest($4::integer[]) AS max_attempts,
     to_timestamp(unnest($5::bigint[])) AS run_at,
     unnest($6::integer[]) AS priority,
-    unnest($7::hstore[]) AS metadata,
+    unnest($7::jsonb[]) AS metadata,
     unnest($8::text[]) AS idempotency_key

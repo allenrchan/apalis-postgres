@@ -3,7 +3,7 @@ use sqlx::{Executor, postgres::types::PgInterval};
 
 use crate::error::Error;
 
-/// Reenqueue jobs orphaned by a dead worker
+/// Recover jobs orphaned by a dead worker and return the number re-enqueued.
 pub async fn reenqueue_orphaned<E>(conn: &mut E, queue: &str, dead_for: u64) -> Result<u64, Error>
 where
     for<'e> &'e mut E: Executor<'e, Database = sqlx::Postgres>,
@@ -15,20 +15,21 @@ where
     };
 
     match sqlx::query_file!("queries/backend/reenqueue_orphaned.sql", dead_for, queue,)
-        .execute(conn)
+        .fetch_one(conn)
         .await
     {
-        Ok(res) => {
-            if res.rows_affected() > 0 {
+        Ok(result) => {
+            if result.requeued > 0 || result.exhausted > 0 {
                 tracing::info!(
-                    "Re-enqueued {} orphaned tasks that were being processed by dead workers",
-                    res.rows_affected()
+                    requeued = result.requeued,
+                    exhausted = result.exhausted,
+                    "Settled jobs orphaned by a worker heartbeat timeout"
                 );
             }
-            Ok(res.rows_affected())
+            Ok(result.requeued as u64)
         }
         Err(e) => {
-            tracing::error!("Failed to re-enqueue orphaned tasks: {e}");
+            tracing::error!("Failed to recover orphaned tasks: {e}");
             Err(e.into())
         }
     }
@@ -54,4 +55,69 @@ where
     .map_ok(|res| res.rows_affected())
     .await?;
     Ok(res)
+}
+
+#[cfg(all(test, feature = "migrate"))]
+mod tests {
+    use super::reenqueue_orphaned;
+    use sqlx::PgPool;
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn orphan_recovery_honors_the_attempt_budget(pool: PgPool) -> sqlx::Result<()> {
+        sqlx::query(
+            "INSERT INTO apalis.workers (id, worker_type, storage_name, last_seen) VALUES
+                ('expired', 'finalize', 'PgStorage', now() - interval '10 minutes'),
+                ('healthy', 'finalize', 'PgStorage', now()),
+                ('foreign', 'other', 'PgStorage', now() - interval '10 minutes')",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO apalis.jobs (id, job, job_type, status, attempts, max_attempts, run_at, lock_at, lock_by) VALUES
+                ('exhausted', ''::bytea, 'finalize', 'Queued', 148, 5, now() - interval '1 minute', now(), 'expired'),
+                ('last-attempt', ''::bytea, 'finalize', 'Running', 4, 5, now() - interval '1 minute', now(), 'expired'),
+                ('recoverable', ''::bytea, 'finalize', 'Queued', 2, 5, now() - interval '1 minute', now(), 'expired'),
+                ('still-owned', ''::bytea, 'finalize', 'Queued', 4, 5, now() - interval '1 minute', now(), 'healthy'),
+                ('other-queue', ''::bytea, 'other', 'Queued', 4, 5, now() - interval '1 minute', now(), 'foreign')",
+        )
+        .execute(&pool)
+        .await?;
+
+        let mut connection = pool.acquire().await?;
+        assert_eq!(
+            reenqueue_orphaned(&mut *connection, "finalize", 300)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            reenqueue_orphaned(&mut *connection, "finalize", 300)
+                .await
+                .unwrap(),
+            0
+        );
+        let statuses = sqlx::query_as::<_, (String, String, i32, bool, bool)>(
+            "SELECT id, status, attempts, done_at IS NOT NULL, lock_by IS NOT NULL OR lock_at IS NOT NULL
+             FROM apalis.jobs ORDER BY id",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(
+            statuses,
+            [
+                ("exhausted".into(), "Killed".into(), 148, true, false),
+                ("last-attempt".into(), "Killed".into(), 5, true, false),
+                ("other-queue".into(), "Queued".into(), 4, false, true),
+                ("recoverable".into(), "Pending".into(), 3, false, false),
+                ("still-owned".into(), "Queued".into(), 4, false, true),
+            ]
+        );
+        let claimed = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM apalis.get_jobs('healthy', 'finalize', 5)",
+        )
+        .fetch_all(&pool)
+        .await?;
+        assert_eq!(claimed, ["recoverable"]);
+        Ok(())
+    }
 }

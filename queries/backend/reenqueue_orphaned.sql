@@ -1,7 +1,7 @@
 WITH stale AS (
     SELECT
         jobs.id,
-        jobs.attempts >= jobs.max_attempts - 1 AS exhausted
+        $3::boolean AND jobs.attempts >= jobs.max_attempts - 1 AS exhausted
     FROM
         apalis.jobs
         INNER JOIN apalis.workers ON jobs.lock_by = workers.id
@@ -18,7 +18,7 @@ WITH stale AS (
         lock_by = NULL,
         lock_at = NULL,
         attempts = CASE
-            WHEN jobs.attempts >= jobs.max_attempts THEN jobs.attempts
+            WHEN stale.exhausted AND jobs.attempts >= jobs.max_attempts THEN jobs.attempts
             ELSE jobs.attempts + 1
         END,
         last_result = CASE

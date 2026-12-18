@@ -8,15 +8,32 @@ pub async fn reenqueue_orphaned<E>(conn: &mut E, queue: &str, dead_for: u64) -> 
 where
     for<'e> &'e mut E: Executor<'e, Database = sqlx::Postgres>,
 {
+    reenqueue_orphaned_with_policy(conn, queue, dead_for, false).await
+}
+
+pub(crate) async fn reenqueue_orphaned_with_policy<E>(
+    conn: &mut E,
+    queue: &str,
+    dead_for: u64,
+    enforce_attempt_budget: bool,
+) -> Result<u64, Error>
+where
+    for<'e> &'e mut E: Executor<'e, Database = sqlx::Postgres>,
+{
     let dead_for = PgInterval {
         months: 0,
         days: 0,
         microseconds: dead_for as i64 * 1_000_000,
     };
 
-    match sqlx::query_file!("queries/backend/reenqueue_orphaned.sql", dead_for, queue,)
-        .fetch_one(conn)
-        .await
+    match sqlx::query_file!(
+        "queries/backend/reenqueue_orphaned.sql",
+        dead_for,
+        queue,
+        enforce_attempt_budget
+    )
+    .fetch_one(conn)
+    .await
     {
         Ok(result) => {
             if result.requeued > 0 || result.exhausted > 0 {
@@ -45,11 +62,25 @@ pub async fn reenqueue_abandoned<E>(
 where
     for<'e> &'e mut E: Executor<'e, Database = sqlx::Postgres>,
 {
+    reenqueue_abandoned_with_policy(executor, queue, worker, task_ids, false).await
+}
+
+pub(crate) async fn reenqueue_abandoned_with_policy<E>(
+    executor: &mut E,
+    queue: &str,
+    worker: &str,
+    task_ids: &[String],
+    enforce_attempt_budget: bool,
+) -> Result<u64, Error>
+where
+    for<'e> &'e mut E: Executor<'e, Database = sqlx::Postgres>,
+{
     let res = sqlx::query_file!(
         "queries/worker/reenqueue_abandoned.sql",
         queue,
         worker,
-        task_ids
+        task_ids,
+        enforce_attempt_budget
     )
     .execute(executor)
     .map_ok(|res| res.rows_affected())
@@ -59,8 +90,15 @@ where
 
 #[cfg(all(test, feature = "migrate"))]
 mod tests {
-    use super::{reenqueue_abandoned, reenqueue_orphaned};
+    use super::{reenqueue_abandoned_with_policy, reenqueue_orphaned_with_policy};
+    use apalis_core::{
+        backend::persistence::Persistence,
+        task::{builder::TaskBuilder, task_id::TaskId},
+        worker::context::WorkerContext,
+    };
     use sqlx::PgPool;
+
+    use crate::{Config, persistence::SqlxPersistence};
 
     #[sqlx::test(migrations = "./migrations")]
     async fn orphan_recovery_honors_the_attempt_budget(pool: PgPool) -> sqlx::Result<()> {
@@ -85,13 +123,13 @@ mod tests {
 
         let mut connection = pool.acquire().await?;
         assert_eq!(
-            reenqueue_orphaned(&mut *connection, "finalize", 300)
+            reenqueue_orphaned_with_policy(&mut *connection, "finalize", 300, true)
                 .await
                 .unwrap(),
             1
         );
         assert_eq!(
-            reenqueue_orphaned(&mut *connection, "finalize", 300)
+            reenqueue_orphaned_with_policy(&mut *connection, "finalize", 300, true)
                 .await
                 .unwrap(),
             0
@@ -145,9 +183,15 @@ mod tests {
             ["exhausted", "last-attempt", "retryable", "foreign-owner"].map(str::to_string);
         let mut connection = pool.acquire().await?;
         assert_eq!(
-            reenqueue_abandoned(&mut *connection, "finalize", "departing", &abandoned)
-                .await
-                .unwrap(),
+            reenqueue_abandoned_with_policy(
+                &mut *connection,
+                "finalize",
+                "departing",
+                &abandoned,
+                true
+            )
+            .await
+            .unwrap(),
             3
         );
         let statuses: Vec<(String, String, i32, bool, bool)> = sqlx::query_as(
@@ -167,9 +211,15 @@ mod tests {
             ]
         );
         assert_eq!(
-            reenqueue_abandoned(&mut *connection, "finalize", "departing", &abandoned)
-                .await
-                .unwrap(),
+            reenqueue_abandoned_with_policy(
+                &mut *connection,
+                "finalize",
+                "departing",
+                &abandoned,
+                true
+            )
+            .await
+            .unwrap(),
             0
         );
         let claimed: Vec<String> =
@@ -177,6 +227,79 @@ mod tests {
                 .fetch_all(&mut *connection)
                 .await?;
         assert_eq!(claimed, ["retryable"]);
+        Ok(())
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn recovery_budget_applies_only_to_the_configured_queue(
+        pool: PgPool,
+    ) -> sqlx::Result<()> {
+        sqlx::query(
+            "INSERT INTO apalis.workers (id, worker_type, storage_name, last_seen) VALUES
+                ('legacy-stale', 'legacy', 'PgStorage', now() - interval '10 minutes'),
+                ('budgeted-stale', 'budgeted', 'PgStorage', now() - interval '10 minutes'),
+                ('legacy-exit', 'legacy', 'PgStorage', now()),
+                ('budgeted-exit', 'budgeted', 'PgStorage', now())",
+        )
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO apalis.jobs (id, job, job_type, status, attempts, max_attempts, run_at, lock_at, lock_by) VALUES
+                ('legacy-orphan', ''::bytea, 'legacy', 'Queued', 0, 1, now() - interval '1 minute', now(), 'legacy-stale'),
+                ('legacy-abandoned', ''::bytea, 'legacy', 'Running', 0, 1, now() - interval '1 minute', now(), 'legacy-exit'),
+                ('budgeted-orphan', ''::bytea, 'budgeted', 'Queued', 0, 1, now() - interval '1 minute', now(), 'budgeted-stale'),
+                ('budgeted-abandoned', ''::bytea, 'budgeted', 'Running', 0, 1, now() - interval '1 minute', now(), 'budgeted-exit')",
+        )
+        .execute(&pool)
+        .await?;
+
+        let mut legacy = SqlxPersistence {
+            pool: pool.clone(),
+            config: Config::default().queue("legacy"),
+        };
+        let mut budgeted = SqlxPersistence {
+            pool: pool.clone(),
+            config: Config::default()
+                .queue("budgeted")
+                .enforce_recovery_attempt_budget(true),
+        };
+        legacy
+            .register(&WorkerContext::new("legacy-replacement"))
+            .await
+            .unwrap();
+        budgeted
+            .register(&WorkerContext::new("budgeted-replacement"))
+            .await
+            .unwrap();
+        for (storage, id, worker) in [
+            (&mut legacy, "legacy-abandoned", "legacy-exit"),
+            (&mut budgeted, "budgeted-abandoned", "budgeted-exit"),
+        ] {
+            let task = TaskBuilder::new(Vec::new())
+                .task_id(TaskId::from_string(id))
+                .build();
+            assert_eq!(
+                storage
+                    .reenqueue_abandoned(vec![task], &WorkerContext::new(worker))
+                    .await
+                    .unwrap(),
+                1
+            );
+        }
+
+        let statuses: Vec<(String, String, i32)> =
+            sqlx::query_as("SELECT id, status, attempts FROM apalis.jobs ORDER BY id")
+                .fetch_all(&pool)
+                .await?;
+        assert_eq!(
+            statuses,
+            [
+                ("budgeted-abandoned".into(), "Killed".into(), 1),
+                ("budgeted-orphan".into(), "Killed".into(), 1),
+                ("legacy-abandoned".into(), "Pending".into(), 1),
+                ("legacy-orphan".into(), "Pending".into(), 1),
+            ]
+        );
         Ok(())
     }
 }

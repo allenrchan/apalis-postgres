@@ -15,7 +15,8 @@ use crate::{
     config::Config,
     error::Error,
     queries::{
-        self, fetch_next, keep_alive, reenqueue_abandoned, reenqueue_orphaned, register_worker,
+        self, fetch_next, keep_alive, reenqueue_abandoned_with_policy,
+        reenqueue_orphaned_with_policy, register_worker,
     },
     sink::push_tasks,
     timestamp::Timestamp,
@@ -44,7 +45,13 @@ impl Persistence for SqlxPersistence {
         let mut tx = self.pool.begin().await?;
         let dead_for = self.config.orphaned_duration().as_secs();
         let queue = self.config.queue.as_ref();
-        let count = reenqueue_orphaned(&mut *tx, queue, dead_for).await?;
+        let count = reenqueue_orphaned_with_policy(
+            &mut *tx,
+            queue,
+            dead_for,
+            self.config.enforce_recovery_attempt_budget,
+        )
+        .await?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -66,7 +73,13 @@ impl Persistence for SqlxPersistence {
         let queue = self.config.queue.as_ref();
         let dead_for = self.config.orphaned_duration().as_secs();
         keep_alive(&mut *txn, queue, worker).await?;
-        let count = reenqueue_orphaned(&mut *txn, queue, dead_for).await?;
+        let count = reenqueue_orphaned_with_policy(
+            &mut *txn,
+            queue,
+            dead_for,
+            self.config.enforce_recovery_attempt_budget,
+        )
+        .await?;
         txn.commit().await?;
         if count > 0 {
             tracing::debug!(
@@ -156,7 +169,14 @@ impl Persistence for SqlxPersistence {
             .map(|t| t.task_id().unwrap().to_string())
             .collect::<Vec<_>>();
         let queue = config.queue.as_ref();
-        let count = reenqueue_abandoned(&mut *txn, queue, worker.name(), &task_ids).await?;
+        let count = reenqueue_abandoned_with_policy(
+            &mut *txn,
+            queue,
+            worker.name(),
+            &task_ids,
+            config.enforce_recovery_attempt_budget,
+        )
+        .await?;
         if count as usize != tasks.len() {
             return Err(Error::ReenqueueMismatch {
                 queued: tasks.len(),

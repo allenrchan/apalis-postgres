@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// - `database_url`: `None`
 /// - `lock_tasks`: `true`
 /// - `persist_results`: `true`
+/// - `enforce_recovery_attempt_budget`: `false`
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     /// The maximum number of jobs fetched in a single batch.
@@ -47,6 +48,10 @@ pub struct Config {
     /// Whether job results should be persisted.
     #[serde(default = "default_events")]
     pub persist_results: bool,
+
+    /// Settle abandoned or orphaned assignments when the retry budget is spent.
+    #[serde(default)]
+    pub enforce_recovery_attempt_budget: bool,
 }
 
 impl Default for Config {
@@ -59,6 +64,7 @@ impl Default for Config {
             database_url: None,
             lock_tasks: true,
             persist_results: true,
+            enforce_recovery_attempt_budget: false,
         }
     }
 }
@@ -229,6 +235,13 @@ impl Config {
     #[must_use]
     pub fn persist_results(mut self, persist_results: bool) -> Self {
         self.persist_results = persist_results;
+        self
+    }
+
+    /// Enforce the attempt budget when recovering worker assignments in this queue.
+    #[must_use]
+    pub fn enforce_recovery_attempt_budget(mut self, enabled: bool) -> Self {
+        self.enforce_recovery_attempt_budget = enabled;
         self
     }
 

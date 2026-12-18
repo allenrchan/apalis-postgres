@@ -1,0 +1,17 @@
+{
+  "db_name": "PostgreSQL",
+  "query": "UPDATE\n    apalis.jobs AS jobs\nSET\n    status = CASE WHEN $4::boolean AND jobs.attempts >= jobs.max_attempts - 1 THEN 'Killed' ELSE 'Pending' END,\n    done_at = CASE WHEN $4::boolean AND jobs.attempts >= jobs.max_attempts - 1 THEN NOW() ELSE NULL END,\n    lock_by = NULL,\n    lock_at = NULL,\n    attempts = CASE\n        WHEN $4::boolean AND jobs.attempts >= jobs.max_attempts THEN jobs.attempts\n        ELSE jobs.attempts + 1\n    END,\n    last_result = CASE\n        WHEN $4::boolean AND jobs.attempts >= jobs.max_attempts - 1\n            THEN '{\"Err\": \"Worker shutdown after the attempt budget was exhausted.\"}'::jsonb\n        ELSE '{\"Err\": \"Re-enqueued due to worker shutdown\"}'::jsonb\n    END\nFROM\n    apalis.workers AS workers\nWHERE\n    jobs.lock_by = workers.id\n    AND jobs.status IN ('Queued', 'Running')\n    AND workers.worker_type = $1\n    AND workers.id = $2\n    AND jobs.id = ANY($3);\n",
+  "describe": {
+    "columns": [],
+    "parameters": {
+      "Left": [
+        "Text",
+        "Text",
+        "TextArray",
+        "Bool"
+      ]
+    },
+    "nullable": []
+  },
+  "hash": "e2b74c5cb75a88d4404a0bab972aa4457490347c8a02e7a30367be4dabc0d9c3"
+}

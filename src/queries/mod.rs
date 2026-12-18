@@ -18,3 +18,6 @@ pub use crate::queries::{
     reenqueue_orphaned::reenqueue_orphaned, register_worker::register_worker,
 };
 pub use crate::sink::push_tasks;
+pub(crate) use reenqueue_orphaned::{
+    reenqueue_abandoned_with_policy, reenqueue_orphaned_with_policy,
+};
